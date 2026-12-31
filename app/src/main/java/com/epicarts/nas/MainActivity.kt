@@ -1,72 +1,83 @@
 package com.epicarts.nas
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
-import android.view.View
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.ListView
-import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.google.android.material.bottomnavigation.BottomNavigationView
-import java.io.File
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import com.epicarts.nas.data.LocalMediaScanner
+import com.epicarts.nas.ui.EpicArtsDashboardScreen
+import com.epicarts.nas.ui.StorageUiState
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var tvFolderTitle: TextView
-    private lateinit var tvEmptyState: TextView
-    private lateinit var btnGrantPermission: Button
-    private lateinit var listFiles: ListView
-    private lateinit var bottomNavigation: BottomNavigationView
+    private var uiState by mutableStateOf(StorageUiState())
 
-    private var currentDir: File = Environment.getExternalStorageDirectory()
+    private val legacyPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshAll(forcePermissionPrompt = false)
+    }
+
+    private val manageStorageLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshAll(forcePermissionPrompt = false)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        refreshStorageStats()
+        ensureStorageAccess()
+        scanMedia()
 
-        tvFolderTitle = findViewById(R.id.tvFolderTitle)
-        tvEmptyState = findViewById(R.id.tvEmptyState)
-        btnGrantPermission = findViewById(R.id.btnGrantPermission)
-        listFiles = findViewById(R.id.listFiles)
-        bottomNavigation = findViewById(R.id.bottomNavigation)
-
-        btnGrantPermission.setOnClickListener {
-            requestAllFilesPermission()
-        }
-
-        bottomNavigation.setOnItemSelectedListener { item ->
-            when (item.itemId) {
-                R.id.nav_storage -> {
-                    loadStorageView()
-                    true
+        setContent {
+            EpicArtsDashboardScreen(
+                state = uiState,
+                onOpenRecent = { item ->
+                    Toast.makeText(this, "Opening ${item.name}", Toast.LENGTH_SHORT).show()
+                },
+                onOpenCategory = { categoryId ->
+                    Toast.makeText(this, "Category: $categoryId", Toast.LENGTH_SHORT).show()
+                },
+                onOpenBin = {
+                    Toast.makeText(this, "Bin (45d) — coming next", Toast.LENGTH_SHORT).show()
+                },
+                onOpenCompressed = {
+                    Toast.makeText(this, "Compressed files — coming next", Toast.LENGTH_SHORT).show()
+                },
+                onOpenLocalStorage = {
+                    ensureStorageAccess()
+                    refreshAll(forcePermissionPrompt = false)
+                },
+                onRefresh = {
+                    refreshAll(forcePermissionPrompt = true)
                 }
-                R.id.nav_settings -> {
-                    tvFolderTitle.text = "Settings"
-                    btnGrantPermission.visibility = View.VISIBLE
-                    btnGrantPermission.text = "Manage Storage Permission"
-                    listFiles.visibility = View.GONE
-                    tvEmptyState.visibility = View.VISIBLE
-                    tvEmptyState.text = "EpicArts v1.0\nTap above to open All files access settings."
-                    true
-                }
-                else -> false
-            }
+            )
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (bottomNavigation.selectedItemId == R.id.nav_storage) {
-            loadStorageView()
+        refreshStorageStats()
+        if (hasStoragePermission()) {
+            scanMedia()
         }
     }
 
-    private fun hasStorageAccess(): Boolean {
+    private fun hasStoragePermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
@@ -74,51 +85,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestAllFilesPermission() {
+    private fun ensureStorageAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                intent.data = Uri.parse("package:$packageName")
-                startActivity(intent)
-            } catch (e: Exception) {
-                val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                startActivity(intent)
+            if (!Environment.isExternalStorageManager()) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                manageStorageLauncher.launch(intent)
             }
+        } else {
+            legacyPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                )
+            )
         }
     }
 
-    private fun loadStorageView() {
-        tvFolderTitle.text = currentDir.name.ifEmpty { "Internal Storage" }
-        if (!hasStorageAccess()) {
-            btnGrantPermission.visibility = View.VISIBLE
-            btnGrantPermission.text = "Grant Storage Access"
-            listFiles.visibility = View.GONE
-            tvEmptyState.visibility = View.VISIBLE
-            tvEmptyState.text = "Allow 'All files access' so EpicArts can display your files."
-            return
+    private fun refreshAll(forcePermissionPrompt: Boolean) {
+        refreshStorageStats()
+        if (forcePermissionPrompt && !hasStoragePermission()) {
+            ensureStorageAccess()
         }
+        scanMedia()
+    }
 
-        btnGrantPermission.visibility = View.GONE
-        val entries = currentDir.listFiles()
-            ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
-            ?: emptyList()
+    private fun refreshStorageStats() {
+        val stat = StatFs(Environment.getExternalStorageDirectory().absolutePath)
+        val total = stat.blockCountLong * stat.blockSizeLong
+        val free = stat.availableBlocksLong * stat.blockSizeLong
+        uiState = uiState.copy(
+            usedBytes = (total - free).coerceAtLeast(0L),
+            totalBytes = total.coerceAtLeast(1L)
+        )
+    }
 
-        if (entries.isEmpty()) {
-            listFiles.visibility = View.GONE
-            tvEmptyState.visibility = View.VISIBLE
-            tvEmptyState.text = "No files found in ${currentDir.absolutePath}"
-        } else {
-            tvEmptyState.visibility = View.GONE
-            listFiles.visibility = View.VISIBLE
-            val names = entries.map { if (it.isDirectory) "📁 ${it.name}" else "📄 ${it.name}" }
-            listFiles.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, names)
-            listFiles.setOnItemClickListener { _, _, position, _ ->
-                val clicked = entries[position]
-                if (clicked.isDirectory) {
-                    currentDir = clicked
-                    loadStorageView()
-                }
-            }
+    private fun scanMedia() {
+        lifecycleScope.launch {
+            uiState = uiState.copy(isRefreshing = true)
+            uiState = LocalMediaScanner.scan(this@MainActivity, uiState)
         }
     }
 }
